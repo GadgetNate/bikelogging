@@ -1,6 +1,9 @@
 import importlib.util
 import math
 import os
+import sqlite3
+import threading
+from http.client import HTTPConnection
 from pathlib import Path
 
 os.environ['BIKELOGGER_DATA'] = '/tmp/bikelogger-test-data'
@@ -315,3 +318,159 @@ def test_usb_video_device_prefers_webcam_over_pi_nodes():
         mod.live_camera_devices = original_devices
         mod.CONFIG.clear()
         mod.CONFIG.update(original_config)
+
+def test_nmea_checksum_validation():
+    valid = '$GNGGA,014217.00,2929.69095,N,09507.78775,W,2,12,1.03,5.5,M,-24.1,M,,*7B'
+    invalid = '$GNGGA,014217.00,2929.69095,N,09507.78775,W,2,12,1.03,5.5,M,-24.1,M,,*00'
+    missing = '$GNGGA,014217.00,2929.69095,N,09507.78775,W,2,12,1.03,5.5,M,-24.1,M,,'
+    assert mod.nmea_checksum_ok(valid)
+    assert not mod.nmea_checksum_ok(invalid)
+    assert mod.nmea_checksum_ok(missing)
+    assert mod.parse_nmea(valid)['sats'] == 12
+    assert mod.parse_nmea(invalid) is None
+    assert mod.parse_nmea(missing)['sats'] == 12
+
+def test_safe_ride_file_rejects_traversal(tmp_path):
+    original = mod.RIDES_DIR
+    try:
+        mod.RIDES_DIR = tmp_path
+        photos = tmp_path / '20260705_120000' / 'photos'
+        photos.mkdir(parents=True)
+        photo = photos / 'photo_1.jpg'
+        photo.write_bytes(b'jpeg')
+        outside = tmp_path / 'secret.jpg'
+        outside.write_bytes(b'secret')
+        (photos / 'link.jpg').symlink_to(outside)
+
+        assert mod.safe_ride_file('20260705_120000', 'photos', 'photo_1.jpg', mod.PHOTO_EXTENSIONS) == photo.resolve()
+        assert mod.safe_ride_file('20260705_120000', 'photos', '..', mod.PHOTO_EXTENSIONS) is None
+        assert mod.safe_ride_file('20260705_120000', 'photos', '../secret.jpg', mod.PHOTO_EXTENSIONS) is None
+        assert mod.safe_ride_file('../etc', 'photos', 'photo_1.jpg', mod.PHOTO_EXTENSIONS) is None
+        assert mod.safe_ride_file('20260705_120000', 'photos', 'notes.txt', mod.PHOTO_EXTENSIONS) is None
+        assert mod.safe_ride_file('20260705_120000', 'photos', 'link.jpg', mod.PHOTO_EXTENSIONS) is None
+    finally:
+        mod.RIDES_DIR = original
+
+def test_allocate_ride_id_avoids_existing_folder(tmp_path, monkeypatch):
+    original = mod.RIDES_DIR
+    try:
+        mod.RIDES_DIR = tmp_path
+        monkeypatch.setattr(mod, 'utc_id', lambda: '20260705_120000')
+        (tmp_path / '20260705_120000').mkdir()
+        assert mod.allocate_ride_id() == '20260705_120000_2'
+    finally:
+        mod.RIDES_DIR = original
+
+def test_mark_interrupted_rides_records_event_without_deleting(tmp_path):
+    original = mod.RIDES_DIR
+    try:
+        mod.RIDES_DIR = tmp_path
+        ride_dir = tmp_path / '20260705_120000'
+        ride_dir.mkdir()
+        db = mod.init_db(ride_dir / 'ride.sqlite')
+        db.execute('insert or replace into meta values(?,?)', ('started_at', '2026-07-05T12:00:00+00:00'))
+        db.commit()
+        db.close()
+
+        mod.mark_interrupted_rides()
+
+        db = sqlite3.connect(str(ride_dir / 'ride.sqlite'))
+        meta = dict(db.execute('select key,value from meta').fetchall())
+        events = db.execute('select type from events').fetchall()
+        db.close()
+        assert ride_dir.exists()
+        assert (ride_dir / 'ride.sqlite').exists()
+        assert meta.get('interrupted_at')
+        assert ('ride_interrupted',) in events
+        assert 'stopped_at' not in meta
+    finally:
+        mod.RIDES_DIR = original
+
+def test_disk_has_space_respects_threshold(monkeypatch):
+    original = mod.CONFIG.get('min_free_disk_mb')
+    try:
+        mod.CONFIG['min_free_disk_mb'] = 250
+        monkeypatch.setattr(mod, 'disk_free_mb', lambda: 100)
+        assert mod.disk_has_space() is False
+        monkeypatch.setattr(mod, 'disk_free_mb', lambda: 400)
+        assert mod.disk_has_space() is True
+        monkeypatch.setattr(mod, 'disk_free_mb', lambda: None)
+        assert mod.disk_has_space() is True
+    finally:
+        if original is None:
+            mod.CONFIG.pop('min_free_disk_mb', None)
+        else:
+            mod.CONFIG['min_free_disk_mb'] = original
+
+class FakePostHandler:
+    def __init__(self, headers):
+        self.headers = headers
+
+def test_post_origin_allows_dashboard_and_rejects_cross_site():
+    assert mod.post_origin_allowed(FakePostHandler({'Host': '192.168.4.1:8080'}))
+    assert mod.post_origin_allowed(FakePostHandler({
+        'Host': '192.168.4.1:8080',
+        'Origin': 'http://192.168.4.1:8080'
+    }))
+    assert not mod.post_origin_allowed(FakePostHandler({
+        'Host': '192.168.4.1:8080',
+        'Origin': 'http://evil.example'
+    }))
+    assert not mod.post_origin_allowed(FakePostHandler({
+        'Host': '192.168.4.1:8080',
+        'Referer': 'http://evil.example/attack'
+    }))
+
+def test_http_photo_and_cross_origin_post(tmp_path):
+    original = mod.RIDES_DIR
+    server = None
+    thread = None
+    try:
+        mod.RIDES_DIR = tmp_path
+        ride_dir = tmp_path / '20260705_120000'
+        photos = ride_dir / 'photos'
+        photos.mkdir(parents=True)
+        (photos / 'photo_1.jpg').write_bytes(b'jpeg-bytes')
+        (photos / 'notes.txt').write_text('nope')
+
+        server = mod.ThreadingHTTPServer(('127.0.0.1', 0), mod.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        conn = HTTPConnection(host, port, timeout=5)
+
+        conn.request('GET', '/ride/20260705_120000/photos/photo_1.jpg')
+        response = conn.getresponse()
+        body = response.read()
+        assert response.status == 200
+        assert body == b'jpeg-bytes'
+
+        conn.request('GET', '/ride/20260705_120000/photos/notes.txt')
+        response = conn.getresponse()
+        response.read()
+        assert response.status == 404
+
+        conn.request('GET', '/ride/20260705_120000/photos/..')
+        response = conn.getresponse()
+        response.read()
+        assert response.status == 404
+
+        conn.request('POST', '/api/stop', headers={'Origin': 'http://evil.example'})
+        response = conn.getresponse()
+        response.read()
+        assert response.status == 403
+
+        conn.request('POST', '/api/stop', headers={'Origin': f'http://{host}:{port}'})
+        response = conn.getresponse()
+        response.read()
+        assert response.status == 303
+        conn.close()
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if thread is not None:
+            thread.join(timeout=2)
+        mod.RIDES_DIR = original
+        if mod.STATE.ride_id:
+            mod.stop_ride('test cleanup')

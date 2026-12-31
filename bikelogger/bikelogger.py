@@ -56,7 +56,8 @@ def load_config():
         'capture_when_idle': False,
         'log_plain_wifi_ssid': True,
         'log_bluetooth_names': True,
-        'rsync_target': ''
+        'rsync_target': '',
+        'min_free_disk_mb': 250
     }
     if CONFIG_PATH.exists():
         try:
@@ -133,11 +134,55 @@ def init_db(path):
     for s in schema: db.execute(s)
     return db
 
+def disk_free_mb():
+    try:
+        return shutil.disk_usage(str(DATA_DIR)).free // (1024 * 1024)
+    except Exception:
+        return None
+
+def disk_has_space():
+    free_mb = disk_free_mb()
+    minimum = int(CONFIG.get('min_free_disk_mb', 250))
+    return free_mb is None or free_mb >= minimum
+
+def allocate_ride_id():
+    base = utc_id()
+    ride_id = base
+    suffix = 2
+    while (RIDES_DIR / ride_id).exists():
+        ride_id = f'{base}_{suffix}'
+        suffix += 1
+    return ride_id
+
+def mark_interrupted_rides():
+    """Record rides left open by a crash or power loss. Does not delete ride data."""
+    if not RIDES_DIR.exists():
+        return
+    for ride_dir in RIDES_DIR.glob('*'):
+        db_path = ride_dir / 'ride.sqlite'
+        if not ride_dir.is_dir() or not db_path.exists():
+            continue
+        db = None
+        try:
+            db = sqlite3.connect(str(db_path))
+            meta = dict(db.execute('select key,value from meta').fetchall())
+            if meta.get('started_at') and not meta.get('stopped_at') and not meta.get('interrupted_at'):
+                ts = now_iso()
+                db.execute('insert or replace into meta values(?,?)', ('interrupted_at', ts))
+                db.execute('insert into events values(?,?,?,?)', (ts, 'ride_interrupted', 'service start found unfinished ride', '{}'))
+                db.commit()
+                print(f'RIDE INTERRUPTED {ride_dir.name}', flush=True)
+        except Exception as e:
+            print(f'Interrupted ride scan warning for {ride_dir.name}: {e}', flush=True)
+        finally:
+            if db is not None:
+                db.close()
+
 def start_ride(reason='manual'):
     with STATE.lock:
         if STATE.ride_id:
             return STATE.ride_id
-        ride_id = utc_id()
+        ride_id = allocate_ride_id()
         ride_dir = RIDES_DIR / ride_id
         (ride_dir / 'photos').mkdir(parents=True, exist_ok=True)
         (ride_dir / 'thumbs').mkdir(parents=True, exist_ok=True)
@@ -183,9 +228,24 @@ def nmea_latlon(value, hemi):
     except Exception:
         return None
 
+def nmea_checksum_ok(line):
+    """Return False only when a checksum is present and does not match."""
+    line=line.strip()
+    if '*' not in line:
+        return True
+    try:
+        body, checksum = line[1:].split('*', 1)
+        calculated = 0
+        for char in body:
+            calculated ^= ord(char)
+        return f'{calculated:02X}' == checksum[:2].upper()
+    except Exception:
+        return False
+
 def parse_nmea(line):
     line=line.strip()
     if not line.startswith('$'): return None
+    if not nmea_checksum_ok(line): return None
     parts=line.split(',')
     typ=parts[0][-3:]
     try:
@@ -268,27 +328,37 @@ class BME280:
 class EnvWorker(threading.Thread):
     daemon=True
     def run(self):
-        sensors=[]
-        try:
-            try: import smbus
-            except Exception: import smbus2 as smbus
-            bus=smbus.SMBus(int(CONFIG['i2c_bus']))
-            for addr in CONFIG['bme280_addresses']:
-                try:
-                    chip=bus.read_byte_data(addr,0xD0)
-                    if chip in (0x60,0x58): sensors.append((f'BME280@0x{addr:02x}', BME280(bus, addr)))
-                except Exception: pass
-            if not sensors: STATE.add_error('No BME280/BMP280 found at 0x76/0x77')
-        except Exception as e:
-            STATE.add_error(f'I2C/BME init: {e}'); return
+        warned_missing=False
         while RUNNING:
-            for name,s in sensors:
-                try:
-                    t,h,p=s.read(); ts=now_iso(); data={'temperature_c':t,'humidity_pct':h,'pressure_hpa':p}
-                    with STATE.lock: STATE.last_env[name]=data
-                    if STATE.db: db_exec('insert into environment values(?,?,?,?,?,?)',(ts,name,t,h,p,json.dumps(data)))
-                except Exception as e: STATE.add_error(f'{name}: {e}')
-            time.sleep(float(CONFIG['env_interval_sec']))
+            sensors=[]
+            try:
+                try: import smbus
+                except Exception: import smbus2 as smbus
+                bus=smbus.SMBus(int(CONFIG['i2c_bus']))
+                for addr in CONFIG['bme280_addresses']:
+                    try:
+                        chip=bus.read_byte_data(addr,0xD0)
+                        if chip in (0x60,0x58): sensors.append((f'BME280@0x{addr:02x}', BME280(bus, addr)))
+                    except Exception: pass
+                if not sensors:
+                    if not warned_missing:
+                        STATE.add_error('No BME280/BMP280 found at 0x76/0x77')
+                        warned_missing=True
+                    time.sleep(10)
+                    continue
+            except Exception as e:
+                STATE.add_error(f'I2C/BME init: {e}')
+                time.sleep(5)
+                continue
+            warned_missing=False
+            while RUNNING:
+                for name,s in sensors:
+                    try:
+                        t,h,p=s.read(); ts=now_iso(); data={'temperature_c':t,'humidity_pct':h,'pressure_hpa':p}
+                        with STATE.lock: STATE.last_env[name]=data
+                        if STATE.db: db_exec('insert into environment values(?,?,?,?,?,?)',(ts,name,t,h,p,json.dumps(data)))
+                    except Exception as e: STATE.add_error(f'{name}: {e}')
+                time.sleep(float(CONFIG['env_interval_sec']))
 
 def signed_16(lo, hi):
     value=(hi << 8) | lo
@@ -356,20 +426,25 @@ class MiniIMU9V2:
 class IMUWorker(threading.Thread):
     daemon=True
     def run(self):
-        try:
-            try: import smbus
-            except Exception: import smbus2 as smbus
-            bus=smbus.SMBus(int(CONFIG['i2c_bus']))
-            sensor=MiniIMU9V2(
-                bus,
-                int(CONFIG['imu_accel_address']),
-                int(CONFIG['imu_mag_address']),
-                [int(addr) for addr in CONFIG['imu_gyro_addresses']]
-            )
-            gyro_status=f'0x{sensor.gyro_addr:02x}' if sensor.gyro_addr is not None else 'not installed'
-            print(f'Pololu LSM303DLHC ready: accel 0x{sensor.accel_addr:02x}, mag 0x{sensor.mag_addr:02x}, gyro {gyro_status}', flush=True)
-        except Exception as e:
-            STATE.add_error(f'Pololu LSM303DLHC init: {e}'); return
+        sensor=None
+        while RUNNING and sensor is None:
+            try:
+                try: import smbus
+                except Exception: import smbus2 as smbus
+                bus=smbus.SMBus(int(CONFIG['i2c_bus']))
+                sensor=MiniIMU9V2(
+                    bus,
+                    int(CONFIG['imu_accel_address']),
+                    int(CONFIG['imu_mag_address']),
+                    [int(addr) for addr in CONFIG['imu_gyro_addresses']]
+                )
+                gyro_status=f'0x{sensor.gyro_addr:02x}' if sensor.gyro_addr is not None else 'not installed'
+                print(f'Pololu LSM303DLHC ready: accel 0x{sensor.accel_addr:02x}, mag 0x{sensor.mag_addr:02x}, gyro {gyro_status}', flush=True)
+            except Exception as e:
+                STATE.add_error(f'Pololu LSM303DLHC init: {e}')
+                time.sleep(5)
+        if sensor is None:
+            return
         while RUNNING:
             try:
                 data=sensor.read(); ts=now_iso()
@@ -453,20 +528,25 @@ class WaveshareUPSHat:
 class UPSWorker(threading.Thread):
     daemon=True
     def run(self):
-        try:
-            try: import smbus
-            except Exception: import smbus2 as smbus
-            bus=smbus.SMBus(int(CONFIG['i2c_bus']))
-            sensor=WaveshareUPSHat(
-                bus,
-                int(CONFIG['ups_address']),
-                float(CONFIG['ups_empty_voltage']),
-                float(CONFIG['ups_full_voltage']),
-                CONFIG.get('ups_model','D')
-            )
-            print(f'Waveshare UPS HAT ({sensor.model}) ready at 0x{sensor.addr:02x}', flush=True)
-        except Exception as e:
-            STATE.add_error(f'Waveshare UPS HAT init: {e}'); return
+        sensor=None
+        while RUNNING and sensor is None:
+            try:
+                try: import smbus
+                except Exception: import smbus2 as smbus
+                bus=smbus.SMBus(int(CONFIG['i2c_bus']))
+                sensor=WaveshareUPSHat(
+                    bus,
+                    int(CONFIG['ups_address']),
+                    float(CONFIG['ups_empty_voltage']),
+                    float(CONFIG['ups_full_voltage']),
+                    CONFIG.get('ups_model','D')
+                )
+                print(f'Waveshare UPS HAT ({sensor.model}) ready at 0x{sensor.addr:02x}', flush=True)
+            except Exception as e:
+                STATE.add_error(f'Waveshare UPS HAT init: {e}')
+                time.sleep(5)
+        if sensor is None:
+            return
         while RUNNING:
             try:
                 data=sensor.read(); ts=now_iso()
@@ -522,6 +602,12 @@ class CameraWorker(threading.Thread):
                     should=bool(STATE.ride_id) or bool(CONFIG.get('capture_when_idle'))
                     ride_dir=STATE.ride_dir
                 if should and ride_dir:
+                    if not disk_has_space():
+                        free_mb=disk_free_mb()
+                        STATE.camera_status=f'skipped capture: disk free {free_mb} MB'
+                        STATE.add_error(STATE.camera_status)
+                        time.sleep(float(CONFIG['camera_interval_sec']))
+                        continue
                     fname=f'photo_{utc_id()}.jpg'; out=ride_dir/'photos'/fname
                     try:
                         # Trigger AF cycle if not continuous; continuous will keep adjusting while bike moves.
@@ -799,19 +885,27 @@ class HealthWorker(threading.Thread):
 class ButtonWorker(threading.Thread):
     daemon=True
     def run(self):
-        try:
-            from gpiozero import Button
-        except Exception as e:
-            STATE.add_error(f'GPIO unavailable: {e}'); return
-        try:
-            start=Button(int(CONFIG['start_button_gpio']), pull_up=True, bounce_time=float(CONFIG['button_bounce_sec']))
-            stop=Button(int(CONFIG['stop_button_gpio']), pull_up=True, bounce_time=float(CONFIG['button_bounce_sec']))
-            start.when_pressed=lambda: start_ride('GPIO start button')
-            stop.when_pressed=lambda: stop_ride('GPIO stop button')
-            print(f'Buttons ready: start GPIO{CONFIG["start_button_gpio"]}, stop GPIO{CONFIG["stop_button_gpio"]}', flush=True)
-            while RUNNING: time.sleep(1)
-        except Exception as e:
-            STATE.add_error(f'GPIO buttons: {e}')
+        warned_gpio=False
+        while RUNNING:
+            try:
+                from gpiozero import Button
+            except Exception as e:
+                if not warned_gpio:
+                    STATE.add_error(f'GPIO unavailable: {e}')
+                    warned_gpio=True
+                time.sleep(5)
+                continue
+            try:
+                start=Button(int(CONFIG['start_button_gpio']), pull_up=True, bounce_time=float(CONFIG['button_bounce_sec']))
+                stop=Button(int(CONFIG['stop_button_gpio']), pull_up=True, bounce_time=float(CONFIG['button_bounce_sec']))
+                start.when_pressed=lambda: start_ride('GPIO start button')
+                stop.when_pressed=lambda: stop_ride('GPIO stop button')
+                print(f'Buttons ready: start GPIO{CONFIG["start_button_gpio"]}, stop GPIO{CONFIG["stop_button_gpio"]}', flush=True)
+                while RUNNING: time.sleep(1)
+                return
+            except Exception as e:
+                STATE.add_error(f'GPIO buttons: {e}')
+                time.sleep(5)
 
 def list_rides():
     rides=[]
@@ -980,6 +1074,11 @@ def start_usb_video_recording(ride_id, ride_dir):
     if not device or not Path(device).exists():
         STATE.usb_video_status='USB camera not found'
         return
+    if not disk_has_space():
+        free_mb=disk_free_mb()
+        STATE.usb_video_status=f'skipped recording: disk free {free_mb} MB'
+        STATE.add_error(f'USB video recording: {STATE.usb_video_status}')
+        return
     width=int(CONFIG.get('usb_video_width', CONFIG.get('live_camera_width', 1280)))
     height=int(CONFIG.get('usb_video_height', CONFIG.get('live_camera_height', 720)))
     fps=int(CONFIG.get('usb_video_fps', CONFIG.get('live_camera_fps', 15)))
@@ -1059,6 +1158,31 @@ def stop_usb_video_recording(reason='manual'):
         STATE.usb_video_proc=None
         STATE.usb_video_file=None
         STATE.usb_video_started_at=None
+
+PHOTO_EXTENSIONS={'.jpg','.jpeg'}
+
+def safe_ride_file(ride_id, folder, filename, allowed_suffixes=None):
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+', ride_id or ''):
+        return None
+    if not filename or filename in ('.', '..') or Path(filename).name != filename:
+        return None
+    if allowed_suffixes is not None and Path(filename).suffix.lower() not in allowed_suffixes:
+        return None
+    base = (RIDES_DIR / ride_id / folder).resolve()
+    path = (base / filename).resolve()
+    try:
+        path.relative_to(base)
+    except ValueError:
+        return None
+    return path
+
+def post_origin_allowed(handler):
+    """Allow same-host browser posts and clients that omit Origin/Referer."""
+    host = (handler.headers.get('Host') or '').strip().lower()
+    candidate = handler.headers.get('Origin') or handler.headers.get('Referer')
+    if not candidate:
+        return True
+    return urlparse(candidate).netloc.lower() == host
 
 def live_camera_page():
     device=live_camera_device()
@@ -1168,8 +1292,21 @@ class Handler(BaseHTTPRequestHandler):
             '-i',device,'-an','-c:v','copy','-f','mpjpeg','-'
         ]
         proc=None
+        stderr_tail=[]
+        def drain_stderr(pipe):
+            try:
+                while True:
+                    chunk=pipe.read(4096)
+                    if not chunk:
+                        break
+                    stderr_tail.append(chunk)
+                    if sum(len(part) for part in stderr_tail) > 65536:
+                        del stderr_tail[:-4]
+            except Exception:
+                pass
         try:
             proc=subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+            threading.Thread(target=drain_stderr, args=(proc.stderr,), daemon=True).start()
             self.send_response(200)
             self.send_header('Content-Type','multipart/x-mixed-replace; boundary=ffmpeg')
             self.send_header('Cache-Control','no-store')
@@ -1184,7 +1321,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 self.wfile.flush()
             if not sent and proc.poll() is not None:
-                err=(proc.stderr.read() or b'').decode('utf-8','replace').strip()
+                err=b''.join(stderr_tail).decode('utf-8','replace').strip()
                 if err:
                     STATE.add_error(f'Live camera stream: {err.splitlines()[-1]}')
         except (BrokenPipeError, ConnectionResetError):
@@ -1204,6 +1341,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
     def do_POST(self):
         path=urlparse(self.path).path
+        if path in ('/api/start','/api/stop') and not post_origin_allowed(self):
+            self.send('forbidden','text/plain',403)
+            return
         if path=='/api/start':
             start_ride('web')
             self.redirect('/')
@@ -1223,18 +1363,17 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith('/ride/') and '/videos/' in path:
             parts=path.split('/')
             rid=parts[2]; fname=parts[-1]
-            if not re.fullmatch(r'[A-Za-z0-9_.-]+',rid) or Path(fname).name != fname or Path(fname).suffix.lower() not in VIDEO_EXTENSIONS:
+            fp=safe_ride_file(rid, 'videos', fname, VIDEO_EXTENSIONS)
+            if fp is None:
                 self.send('not found','text/plain',404); return
-            fp=RIDES_DIR/rid/'videos'/fname
             self.send_file(fp); return
         if path.startswith('/ride/') and '/photos/' in path:
             parts=path.split('/')
             rid=parts[2]; fname=parts[-1]
-            if not re.fullmatch(r'[A-Za-z0-9_.-]+',rid) or Path(fname).name != fname:
+            fp=safe_ride_file(rid, 'photos', fname, PHOTO_EXTENSIONS)
+            if fp is None or not fp.is_file():
                 self.send('not found','text/plain',404); return
-            fp=RIDES_DIR/rid/'photos'/fname
-            if fp.is_file(): self.send(fp.read_bytes(),'image/jpeg'); return
-            self.send('not found','text/plain',404); return
+            self.send_file(fp, 'image/jpeg'); return
         if path.startswith('/ride/'):
             rid=path.split('/')[2]
             if not re.fullmatch(r'[A-Za-z0-9_.-]+',rid):
@@ -1303,6 +1442,7 @@ def main():
         RUNNING=False; stop_ride(f'signal {sig}'); sys.exit(0)
     signal.signal(signal.SIGTERM, handle); signal.signal(signal.SIGINT, handle)
     print('BikeLogger starting', now_iso(), flush=True)
+    mark_interrupted_rides()
     threads=[GPSWorker(), EnvWorker(), IMUWorker(), UPSWorker(), CameraWorker(), WiFiWorker(), BluetoothWorker(), HealthWorker(), ButtonWorker()]
     for t in threads: t.start()
     host=CONFIG['web_host']; port=int(CONFIG['web_port'])

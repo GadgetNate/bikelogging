@@ -36,5 +36,6 @@
   "capture_when_idle": false,
   "log_plain_wifi_ssid": true,
   "log_bluetooth_names": true,
-  "rsync_target": ""
+  "rsync_target": "",
+  "min_free_disk_mb": 250
 }
